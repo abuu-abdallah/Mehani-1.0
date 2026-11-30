@@ -11,6 +11,11 @@ on:
         description: 'Optional integer versionCode override (defaults to 100 + github.run_number)'
         required: false
         default: ''
+      require_release_signing:
+        description: 'Fail workflow if release signing secrets are missing (enable before Uptodown/Play uploads)'
+        required: false
+        default: false
+        type: boolean
   push:
     branches:
       - main
@@ -79,36 +84,62 @@ jobs:
         working-directory: android
         run: chmod +x gradlew
 
-      - name: Build Debug APK (for direct device testing)
+      - name: Build Debug APK (direct phone testing ONLY — never upload to stores)
         working-directory: android
         run: ./gradlew assembleDebug --no-daemon --stacktrace
 
-      - name: Prepare Debug APK artifact
+      - name: Prepare Debug Test APK artifact
         run: |
           mkdir -p apk-output
-          cp android/app/build/outputs/apk/debug/app-debug.apk apk-output/mehani-sudan.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk apk-output/mehani-sudan-debug-test-only.apk
 
-      - name: Upload mehani-sudan.apk
+      - name: Upload Debug Test APK (NOT for Uptodown or Play Store)
         uses: actions/upload-artifact@v4
         with:
-          name: mehani-sudan-apk
-          path: apk-output/mehani-sudan.apk
-          retention-days: 30
+          name: mehani-sudan-debug-test-only-apk
+          path: apk-output/mehani-sudan-debug-test-only.apk
+          retention-days: 14
 
-      - name: Decode Upload Keystore (when Release Signing secrets are configured)
+      - name: Decode & Validate Upload Keystore (when Release Signing secrets are configured)
         id: keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          REQUIRE_SIGNING: ${{ github.event.inputs.require_release_signing }}
         run: |
           if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
-            echo "$KEYSTORE_B64" | base64 --decode > /tmp/mehani-upload.jks
+            printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > /tmp/mehani-upload.jks
+            if [ ! -s /tmp/mehani-upload.jks ]; then
+              echo "::error::Decoded ANDROID_KEYSTORE_BASE64 is empty. Re-encode mehani-upload-keystore.jks as a clean Base64 string."
+              exit 1
+            fi
+            if ! keytool -list -keystore /tmp/mehani-upload.jks -alias "$KEY_ALIAS" -storepass "$STORE_PASS" >/dev/null 2>&1; then
+              echo "::error::Keystore validation failed: check ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS ('$KEY_ALIAS')."
+              exit 1
+            fi
             echo "MEHANI_UPLOAD_STORE_FILE=/tmp/mehani-upload.jks" >> "$GITHUB_ENV"
             echo "has_signing=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Release signing secrets not yet configured; skipping signed Uptodown APK & Play Store AAB builds."
+            {
+              echo "### ⚠️ Release Signing Secrets Not Configured Yet"
+              echo ""
+              echo "Only **\`mehani-sudan-debug-test-only-apk\`** was built (signed with \`CN=Android Debug\`)."
+              echo ""
+              echo "**Do NOT upload the Debug APK to Uptodown or Google Play** — Uptodown rejects \`Android Debug\` signatures as mismatched/non-unique certificates."
+              echo ""
+              echo "To generate **\`mehani-sudan-uptodown-release.apk\`** and **\`mehani-sudan-play-release.aab\`**, follow \`android/PLAY_STORE_PUBLISHING_GUIDE.md\` and add these 4 GitHub Repository Secrets:"
+              echo "- \`ANDROID_KEYSTORE_BASE64\`"
+              echo "- \`ANDROID_KEYSTORE_PASSWORD\`"
+              echo "- \`ANDROID_KEY_ALIAS\`"
+              echo "- \`ANDROID_KEY_PASSWORD\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            if [ "$REQUIRE_SIGNING" = "true" ]; then
+              echo "::error::require_release_signing is enabled, but one or more ANDROID_KEYSTORE_* GitHub Secrets are missing."
+              exit 1
+            fi
             echo "has_signing=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -120,6 +151,39 @@ jobs:
           MEHANI_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           MEHANI_UPLOAD_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
+
+      - name: Verify Release APK Signature & Certificate Fingerprint
+        if: steps.keystore.outputs.has_signing == 'true'
+        run: |
+          RELEASE_APK="android/app/build/outputs/apk/release/app-release.apk"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found inside $ANDROID_HOME/build-tools"
+            exit 1
+          fi
+
+          CERT_VERIFY="$("$APKSIGNER" verify --verbose --print-certs "$RELEASE_APK")"
+          echo "$CERT_VERIFY"
+
+          if echo "$CERT_VERIFY" | grep -qi "Android Debug"; then
+            echo "::error::Release APK appears to be signed with Android Debug certificate! Aborting upload."
+            exit 1
+          fi
+
+          SIGNER_DN="$(echo "$CERT_VERIFY" | grep -m 1 "Signer #1 certificate DN:" || true)"
+          SIGNER_SHA256="$(echo "$CERT_VERIFY" | grep -m 1 "Signer #1 certificate SHA-256 digest:" || true)"
+
+          {
+            echo "### ✅ Signed Store Release Ready (\`com.mehani.sudan\`)"
+            echo ""
+            echo "- **Version:** \`${ANDROID_VERSION_NAME}\` (versionCode \`${ANDROID_VERSION_CODE}\`)"
+            echo "- **${SIGNER_DN:-Signer verified}**"
+            echo "- **${SIGNER_SHA256:-SHA-256 verified}**"
+            echo "- **Uptodown Upload File:** \`mehani-sudan-uptodown-release.apk\` (from artifact \`mehani-sudan-uptodown-release-apk\`)"
+            echo "- **Google Play Upload File (later):** \`mehani-sudan-play-release.aab\` (from artifact \`mehani-sudan-play-release-aab\`)"
+            echo ""
+            echo "> Never upload \`mehani-sudan-debug-test-only.apk\` to Uptodown or Google Play."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Prepare Signed Release Artifacts (Uptodown APK + Play AAB)
         if: steps.keystore.outputs.has_signing == 'true'
